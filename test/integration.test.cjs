@@ -50,7 +50,8 @@ test("production HTTP and database flows", async (t) => {
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-  let admin, member, cookie, adminCookie, eventId;
+  let admin, member, superAdmin, cookie, adminCookie, superCookie, eventId;
+  const supportIds = [];
   try {
     admin = (
       await auth.register({
@@ -60,6 +61,18 @@ test("production HTTP and database flows", async (t) => {
         batchYear: 2000,
       })
     ).user;
+    superAdmin = (
+      await auth.register({
+        email: `super-${suffix}@example.test`,
+        password,
+        fullName: "Test Super Admin",
+        batchYear: 1999,
+      })
+    ).user;
+    await prisma.user.update({
+      where: { id: superAdmin.id },
+      data: { role: "SUPER_ADMIN", status: "APPROVED" },
+    });
     member = (
       await auth.register({
         email: `member-${suffix}@example.test`,
@@ -130,6 +143,12 @@ test("production HTTP and database flows", async (t) => {
           password,
         });
         adminCookie = adminLogin.headers.get("set-cookie").split(";")[0];
+        const superLogin = await request("POST", "/api/auth/login", {
+          email: superAdmin.email,
+          password,
+        });
+        assert.equal(superLogin.status, 201);
+        superCookie = superLogin.headers.get("set-cookie").split(";")[0];
       },
     );
 
@@ -298,25 +317,186 @@ test("production HTTP and database flows", async (t) => {
       },
     );
 
-    await t.test(
-      "the last approved administrator cannot be demoted, suspended or deleted",
-      async () => {
-        const users = app.get(UsersService);
-        await assert.rejects(
-          users.updateUserRole(admin.id, { role: "MEMBER" }, admin.id),
-          /administrator must remain/,
-        );
-        await assert.rejects(
-          users.updateUserStatus(admin.id, { status: "SUSPENDED" }, admin.id),
-          /administrator must remain/,
-        );
-        await assert.rejects(
-          users.deleteUser(admin.id, admin.id),
-          /administrator must remain/,
+    await t.test("only super admins control administrator access", async () => {
+      const path = `/api/users/${member.id}/role`;
+      assert.equal(
+        (await request("PATCH", path, { role: "ADMIN" }, adminCookie)).status,
+        403,
+      );
+      assert.equal(
+        (await request("PATCH", path, { role: "ADMIN" }, cookie)).status,
+        403,
+      );
+      assert.equal(
+        (await request("PATCH", path, { role: "SUPER_ADMIN" }, superCookie))
+          .status,
+        400,
+      );
+      assert.equal(
+        (await request("PATCH", path, { role: "ADMIN" }, superCookie)).status,
+        200,
+      );
+      assert.equal(
+        (await prisma.user.findUnique({ where: { id: member.id } })).role,
+        "ADMIN",
+      );
+      assert.equal(
+        (
+          await request(
+            "PATCH",
+            `/api/users/${member.id}/status`,
+            { status: "SUSPENDED" },
+            adminCookie,
+          )
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await request(
+            "DELETE",
+            `/api/users/${member.id}`,
+            undefined,
+            adminCookie,
+          )
+        ).status,
+        403,
+      );
+      assert.equal(
+        (await request("PATCH", path, { role: "MEMBER" }, superCookie)).status,
+        200,
+      );
+      for (const authCookie of [adminCookie, superCookie]) {
+        assert.equal(
+          (
+            await request(
+              "PATCH",
+              `/api/users/${superAdmin.id}/role`,
+              { role: "MEMBER" },
+              authCookie,
+            )
+          ).status,
+          403,
         );
         assert.equal(
-          (await prisma.user.findUnique({ where: { id: admin.id } })).role,
-          "ADMIN",
+          (
+            await request(
+              "PATCH",
+              `/api/users/${superAdmin.id}/status`,
+              { status: "SUSPENDED" },
+              authCookie,
+            )
+          ).status,
+          403,
+        );
+        assert.equal(
+          (
+            await request(
+              "DELETE",
+              `/api/users/${superAdmin.id}`,
+              undefined,
+              authCookie,
+            )
+          ).status,
+          403,
+        );
+      }
+      const audit = await prisma.actorAuditLog.findFirst({
+        where: {
+          actorId: superAdmin.id,
+          targetId: member.id,
+          action: "USER_ROLE_UPDATE_ADMIN",
+        },
+      });
+      assert.ok(audit);
+    });
+
+    await t.test(
+      "only super admins review contributions; verified history is immutable and rejected records are deleted",
+      async () => {
+        for (const authCookie of [cookie, adminCookie]) {
+          for (const path of [
+            "/api/developer-support",
+            "/api/developer-support/summary",
+          ])
+            assert.equal(
+              (await request("GET", path, undefined, authCookie)).status,
+              403,
+            );
+        }
+        const ids = [];
+        for (let index = 0; index < 2; index++) {
+          const submitted = await request("POST", "/api/developer-support", {
+            name: "Integration donor",
+            amount: 100,
+            transactionId: `${suffix}${index}X`.toUpperCase(),
+          });
+          assert.equal(submitted.status, 201);
+          const { id } = await submitted.json();
+          ids.push(id);
+          supportIds.push(id);
+        }
+        const path = `/api/developer-support/${ids[0]}`;
+        assert.equal(
+          (await request("PATCH", path, { status: "VERIFIED" }, adminCookie))
+            .status,
+          403,
+        );
+        assert.equal(
+          (await request("PATCH", path, { status: "PENDING" }, superCookie))
+            .status,
+          400,
+        );
+        assert.equal(
+          (await request("PATCH", path, { status: "VERIFIED" }, superCookie))
+            .status,
+          200,
+        );
+        assert.equal(
+          (await request("PATCH", path, { status: "REJECTED" }, superCookie))
+            .status,
+          404,
+        );
+        assert.equal(
+          (await prisma.developerSupport.findUnique({ where: { id: ids[0] } }))
+            .status,
+          "VERIFIED",
+        );
+        const totals = await (
+          await request(
+            "GET",
+            "/api/developer-support/summary",
+            undefined,
+            superCookie,
+          )
+        ).json();
+        assert.equal(
+          totals.find((row) => row.status === "VERIFIED").amount,
+          100,
+        );
+        assert.equal(
+          (
+            await request(
+              "PATCH",
+              `/api/developer-support/${ids[1]}`,
+              { status: "REJECTED" },
+              superCookie,
+            )
+          ).status,
+          200,
+        );
+        assert.equal(
+          await prisma.developerSupport.findUnique({ where: { id: ids[1] } }),
+          null,
+        );
+        assert.ok(
+          await prisma.actorAuditLog.findFirst({
+            where: {
+              targetId: ids[1],
+              action: "DEVELOPER_SUPPORT_REJECTED",
+              actorId: superAdmin.id,
+            },
+          }),
         );
       },
     );
@@ -347,14 +527,26 @@ test("production HTTP and database flows", async (t) => {
     await t.test(
       "failed audit insert rolls back the moderation mutation",
       async () => {
-        await assert.rejects(
-          app
-            .get(UsersService)
-            .updateUserStatus(
-              member.id,
-              { status: "SUSPENDED" },
-              "missing-actor",
+        const users = new UsersService({
+          user: prisma.user,
+          $transaction: (callback, options) =>
+            prisma.$transaction(
+              (tx) =>
+                callback({
+                  user: tx.user,
+                  actorAuditLog: {
+                    create: ({ data }) =>
+                      tx.actorAuditLog.create({
+                        data: { ...data, actorId: "missing-actor" },
+                      }),
+                  },
+                }),
+              options,
             ),
+        });
+        await assert.rejects(
+          users.updateUserStatus(member.id, { status: "SUSPENDED" }, admin.id),
+          (error) => error.code === "P2003",
         );
         assert.equal(
           (await prisma.user.findUnique({ where: { id: member.id } })).status,
@@ -447,12 +639,17 @@ test("production HTTP and database flows", async (t) => {
       },
     );
   } finally {
-    if (admin || member)
+    if (admin || member || superAdmin)
       await prisma.user.deleteMany({
-        where: { id: { in: [admin?.id, member?.id].filter(Boolean) } },
+        where: {
+          id: { in: [admin?.id, member?.id, superAdmin?.id].filter(Boolean) },
+        },
       });
     await prisma.event.deleteMany({
       where: { createdById: admin?.id || "none" },
+    });
+    await prisma.developerSupport.deleteMany({
+      where: { id: { in: supportIds } },
     });
     await prisma.apiRateLimit.deleteMany();
     await app.close();
