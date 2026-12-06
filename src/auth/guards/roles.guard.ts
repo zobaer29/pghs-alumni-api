@@ -1,7 +1,12 @@
-import { CanActivate, ExecutionContext, Injectable, ForbiddenException } from '@nestjs/common';
-import { Reflector } from '@nestjs/core';
-import { Role } from '@prisma/client';
-import { ROLES_KEY } from '../decorators/roles.decorator';
+import {
+  CanActivate,
+  ExecutionContext,
+  Injectable,
+  ForbiddenException,
+} from "@nestjs/common";
+import { Reflector } from "@nestjs/core";
+import { Role } from "@prisma/client";
+import { ROLES_KEY } from "../decorators/roles.decorator";
 
 @Injectable()
 export class RolesGuard implements CanActivate {
@@ -19,13 +24,14 @@ export class RolesGuard implements CanActivate {
 
     const { user } = context.switchToHttp().getRequest();
     if (!user || !user.role) {
-      throw new ForbiddenException('User context missing or unauthenticated.');
+      throw new ForbiddenException("User context missing or unauthenticated.");
     }
 
-    const hasRole = requiredRoles.includes(user.role);
+    const hasRole =
+      user.status === "APPROVED" && requiredRoles.includes(user.role);
     if (!hasRole) {
       throw new ForbiddenException(
-        `Access denied. Requires one of roles: ${requiredRoles.join(', ')}`,
+        `Access denied. Requires one of roles: ${requiredRoles.join(", ")}`,
       );
     }
 

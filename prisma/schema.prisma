@@ -43,7 +43,11 @@ model User {
 
   profile   Profile?
   posts     Post[]
+  sessions  Session[]
+  registrations EventRegistration[]
   auditLogs ActorAuditLog[]
+
+  @@index([status, createdAt])
 }
 
 model Profile {
@@ -88,7 +92,7 @@ model Post {
   author   User      @relation(fields: [authorId], references: [id], onDelete: Cascade)
 
   @@index([status, createdAt])
-  @@index([authorId])
+  @@index([authorId, createdAt])
 }
 
 model Event {
@@ -103,6 +107,8 @@ model Event {
   youtubeUrl  String?
   createdById String
   createdAt   DateTime @default(now())
+
+  registrations EventRegistration[]
 
   @@index([startsAt])
 }
@@ -120,6 +126,8 @@ model Campaign {
   youtubeUrl   String?
   isActive     Boolean   @default(true)
   createdAt    DateTime  @default(now())
+
+  @@index([isActive, createdAt])
 }
 
 model GuestMessage {
@@ -138,15 +146,46 @@ model GuestMessage {
 
 model ActorAuditLog {
   id         String   @id @default(cuid())
-  actorId    String
+  actorId    String?
   action     String   // e.g. MEMBER_APPROVED, POST_APPROVED, USER_SUSPENDED
   targetType String
   targetId   String
   note       String?
   createdAt  DateTime @default(now())
 
-  actor User @relation(fields: [actorId], references: [id], onDelete: Cascade)
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
 
   @@index([actorId])
   @@index([targetType, targetId])
+}
+
+model Session {
+  id        String   @id
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model ApiRateLimit {
+  key     String   @id
+  count   Int
+  resetAt DateTime
+
+  @@index([resetAt])
+}
+
+model EventRegistration {
+  id        String   @id @default(cuid())
+  userId    String
+  eventId   String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  event     Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, eventId])
+  @@index([eventId])
 }

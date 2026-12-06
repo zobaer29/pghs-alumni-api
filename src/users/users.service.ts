@@ -1,18 +1,39 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
-import { UserStatus, Role } from '@prisma/client';
-import { UpdateUserStatusDto, UpdateUserRoleDto } from './dto/user.dto';
+import {
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from "@nestjs/common";
+import { PrismaService } from "../prisma/prisma.service";
+import { UserStatus, Role } from "@prisma/client";
+import { UpdateProfileDto } from "./dto/profile.dto";
+import { UsersQueryDto } from "../common/query.dto";
+import { Prisma } from "@prisma/client";
+import { UpdateUserStatusDto, UpdateUserRoleDto } from "./dto/user.dto";
+
+import { pagination } from "../common/pagination";
+import { publicUser } from "../common/privacy";
 
 @Injectable()
 export class UsersService {
   constructor(private prisma: PrismaService) {}
 
-  async getUsers(query: { status?: UserStatus; batchYear?: number; search?: string; page?: number; limit?: number }, userRole: Role) {
-    const pageNum = query.page || 1;
-    const limitNum = query.limit || 20;
-    const skip = (pageNum - 1) * limitNum;
+  private async protectLastAdmin(tx: Prisma.TransactionClient, userId: string) {
+    const user = await tx.user.findUnique({ where: { id: userId } });
+    if (user?.role === Role.ADMIN && user.status === UserStatus.APPROVED) {
+      const admins = await tx.user.count({
+        where: { role: Role.ADMIN, status: UserStatus.APPROVED },
+      });
+      if (admins <= 1)
+        throw new ForbiddenException(
+          "At least one approved administrator must remain.",
+        );
+    }
+  }
 
-    const where: any = {};
+  async getUsers(query: UsersQueryDto, userRole: Role) {
+    const { pageNum, limitNum, skip } = pagination(query.page, query.limit);
+
+    const where: Prisma.UserWhereInput = {};
 
     if (query.status) {
       if (userRole === Role.ADMIN) {
@@ -26,16 +47,44 @@ export class UsersService {
 
     if (query.batchYear) {
       where.profile = {
-        ...where.profile,
         batchYear: Number(query.batchYear),
       };
     }
 
     if (query.search) {
       where.OR = [
-        { email: { contains: query.search, mode: 'insensitive' } },
-        { profile: { fullName: { contains: query.search, mode: 'insensitive' } } },
-        { profile: { occupation: { contains: query.search, mode: 'insensitive' } } },
+        ...(userRole === Role.ADMIN
+          ? [
+              {
+                email: { contains: query.search, mode: "insensitive" as const },
+              },
+            ]
+          : [
+              {
+                AND: [
+                  { profile: { hideEmail: false } },
+                  {
+                    email: {
+                      contains: query.search,
+                      mode: "insensitive" as const,
+                    },
+                  },
+                ],
+              },
+            ]),
+        {
+          profile: {
+            fullName: { contains: query.search, mode: "insensitive" as const },
+          },
+        },
+        {
+          profile: {
+            occupation: {
+              contains: query.search,
+              mode: "insensitive" as const,
+            },
+          },
+        },
       ];
     }
 
@@ -52,13 +101,13 @@ export class UsersService {
           createdAt: true,
           profile: true,
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       }),
       this.prisma.user.count({ where }),
     ]);
 
     return {
-      users,
+      users: userRole === Role.ADMIN ? users : users.map(publicUser),
       pagination: {
         page: pageNum,
         limit: limitNum,
@@ -68,37 +117,50 @@ export class UsersService {
     };
   }
 
-  async updateUserStatus(targetUserId: string, dto: UpdateUserStatusDto, actorId: string) {
-    const user = await this.prisma.user.findUnique({ where: { id: targetUserId } });
+  async updateUserStatus(
+    targetUserId: string,
+    dto: UpdateUserStatusDto,
+    actorId: string,
+  ) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: targetUserId },
+    });
     if (!user) {
-      throw new NotFoundException('User not found.');
+      throw new NotFoundException("User not found.");
     }
 
     const isApproval = dto.status === UserStatus.APPROVED;
 
-    const updatedUser = await this.prisma.user.update({
-      where: { id: targetUserId },
-      data: {
-        status: dto.status,
-        emailVerified: isApproval ? true : undefined,
-        profile: {
-          update: {
-            verifiedAlumni: isApproval ? true : undefined,
+    const updatedUser = await this.prisma.$transaction(
+      async (tx) => {
+        if (dto.status !== UserStatus.APPROVED)
+          await this.protectLastAdmin(tx, targetUserId);
+        const result = await tx.user.update({
+          where: { id: targetUserId },
+          data: {
+            status: dto.status,
+            emailVerified: isApproval ? true : undefined,
+            profile: {
+              update: {
+                verifiedAlumni: isApproval ? true : undefined,
+              },
+            },
           },
-        },
+          include: { profile: true },
+        });
+        await tx.actorAuditLog.create({
+          data: {
+            actorId,
+            action: `USER_STATUS_UPDATE_${dto.status}`,
+            targetType: "User",
+            targetId: targetUserId,
+            note: dto.note || `User status changed to ${dto.status}`,
+          },
+        });
+        return result;
       },
-      include: { profile: true },
-    });
-
-    await this.prisma.actorAuditLog.create({
-      data: {
-        actorId,
-        action: `USER_STATUS_UPDATE_${dto.status}`,
-        targetType: 'User',
-        targetId: targetUserId,
-        note: dto.note || `User status changed to ${dto.status}`,
-      },
-    });
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
 
     return {
       message: `User status updated to ${dto.status}.`,
@@ -113,27 +175,40 @@ export class UsersService {
     };
   }
 
-  async updateUserRole(targetUserId: string, dto: UpdateUserRoleDto, actorId: string) {
-    const user = await this.prisma.user.findUnique({ where: { id: targetUserId } });
+  async updateUserRole(
+    targetUserId: string,
+    dto: UpdateUserRoleDto,
+    actorId: string,
+  ) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: targetUserId },
+    });
     if (!user) {
-      throw new NotFoundException('User not found.');
+      throw new NotFoundException("User not found.");
     }
 
-    const updatedUser = await this.prisma.user.update({
-      where: { id: targetUserId },
-      data: { role: dto.role },
-      include: { profile: true },
-    });
-
-    await this.prisma.actorAuditLog.create({
-      data: {
-        actorId,
-        action: `USER_ROLE_UPDATE_${dto.role}`,
-        targetType: 'User',
-        targetId: targetUserId,
-        note: `User role updated to ${dto.role}`,
+    const updatedUser = await this.prisma.$transaction(
+      async (tx) => {
+        if (dto.role !== Role.ADMIN)
+          await this.protectLastAdmin(tx, targetUserId);
+        const result = await tx.user.update({
+          where: { id: targetUserId },
+          data: { role: dto.role },
+          include: { profile: true },
+        });
+        await tx.actorAuditLog.create({
+          data: {
+            actorId,
+            action: `USER_ROLE_UPDATE_${dto.role}`,
+            targetType: "User",
+            targetId: targetUserId,
+            note: `User role updated to ${dto.role}`,
+          },
+        });
+        return result;
       },
-    });
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
 
     return {
       message: `User role updated to ${dto.role}.`,
@@ -144,23 +219,33 @@ export class UsersService {
     };
   }
 
-  async deleteUser(id: string) {
-    const user = await this.prisma.user.findUnique({ where: { id } });
-    if (!user) {
-      throw new NotFoundException('User not found.');
-    }
-    await this.prisma.user.delete({ where: { id } });
-    return { message: 'User deleted successfully.' };
+  async deleteUser(id: string, actorId: string) {
+    await this.prisma.$transaction(
+      async (tx) => {
+        await this.protectLastAdmin(tx, id);
+        await tx.actorAuditLog.create({
+          data: {
+            actorId,
+            action: "USER_DELETED",
+            targetType: "User",
+            targetId: id,
+          },
+        });
+        await tx.user.delete({ where: { id } });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+    return { message: "User deleted successfully." };
   }
 
-  async updateMyProfile(userId: string, data: any) {
+  async updateMyProfile(userId: string, data: UpdateProfileDto) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       include: { profile: true },
     });
 
     if (!user) {
-      throw new NotFoundException('User not found.');
+      throw new NotFoundException("User not found.");
     }
 
     const {
@@ -183,17 +268,13 @@ export class UsersService {
       hideEmail,
     } = data;
 
-    const parsedSkills = Array.isArray(skills)
-      ? skills
-      : typeof skills === 'string'
-      ? skills.split(',').map((s: string) => s.trim()).filter(Boolean)
-      : undefined;
+    const parsedSkills = Array.isArray(skills) ? skills : undefined;
 
-    const updatedProfile = await this.prisma.profile.upsert({
+    await this.prisma.profile.upsert({
       where: { userId },
       create: {
         userId,
-        fullName: fullName || 'Alumni Member',
+        fullName: fullName || "Alumni Member",
         batchYear: batchYear ? Number(batchYear) : 2020,
         rollNumber,
         bio,
@@ -206,10 +287,10 @@ export class UsersService {
         skills: parsedSkills || [],
         linkedinUrl,
         facebookUrl,
-        isMentor: Boolean(isMentor),
+        isMentor: isMentor,
         phone,
-        hidePhone: hidePhone !== undefined ? Boolean(hidePhone) : true,
-        hideEmail: hideEmail !== undefined ? Boolean(hideEmail) : true,
+        hidePhone: hidePhone !== undefined ? hidePhone : true,
+        hideEmail: hideEmail !== undefined ? hideEmail : true,
       },
       update: {
         fullName: fullName !== undefined ? fullName : undefined,
@@ -225,10 +306,10 @@ export class UsersService {
         skills: parsedSkills !== undefined ? parsedSkills : undefined,
         linkedinUrl: linkedinUrl !== undefined ? linkedinUrl : undefined,
         facebookUrl: facebookUrl !== undefined ? facebookUrl : undefined,
-        isMentor: isMentor !== undefined ? Boolean(isMentor) : undefined,
+        isMentor: isMentor !== undefined ? isMentor : undefined,
         phone: phone !== undefined ? phone : undefined,
-        hidePhone: hidePhone !== undefined ? Boolean(hidePhone) : undefined,
-        hideEmail: hideEmail !== undefined ? Boolean(hideEmail) : undefined,
+        hidePhone: hidePhone !== undefined ? hidePhone : undefined,
+        hideEmail: hideEmail !== undefined ? hideEmail : undefined,
       },
     });
 
@@ -245,7 +326,7 @@ export class UsersService {
     });
 
     return {
-      message: 'Profile updated successfully.',
+      message: "Profile updated successfully.",
       user: updatedUser,
     };
   }

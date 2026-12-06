@@ -1,39 +1,24 @@
-import { NestFactory } from '@nestjs/core';
-import { ValidationPipe } from '@nestjs/common';
-import cookieParser = require('cookie-parser');
-import { json, urlencoded } from 'express';
-import { AppModule } from './app.module';
+import { NestFactory } from "@nestjs/core";
+import { ConfigService } from "@nestjs/config";
+import { AppModule } from "./app.module";
+import { configureApp } from "./app.setup";
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, { bodyParser: false });
-
-  app.use(json({ limit: '10mb' }));
-  app.use(urlencoded({ extended: true, limit: '10mb' }));
-
-  const clientUrls = (process.env.CLIENT_URL ?? '')
-    .split(',')
-    .map((value) => value.trim())
-    .filter(Boolean);
-
-  app.enableCors({
-    origin: clientUrls.length > 0 ? clientUrls : true,
-    credentials: true,
-  });
-
-  app.use(cookieParser());
-  
-  // Validation Pipe
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      transform: true,
-      forbidNonWhitelisted: true,
-    }),
+  configureApp(app);
+  const server = app.getHttpServer();
+  server.requestTimeout = 30000;
+  server.headersTimeout = 10000;
+  server.keepAliveTimeout = 5000;
+  await app.listen(
+    app.get(ConfigService).get<number>("PORT") || 5000,
+    "0.0.0.0",
   );
-
-  const port = Number(process.env.PORT ?? 5000);
-  await app.listen(port);
-  console.log(`🚀 NestJS Alumni API Server running on port ${port}`);
 }
 
-bootstrap();
+bootstrap().catch(() => {
+  console.error(
+    "API startup failed. Check environment configuration and database availability.",
+  );
+  process.exitCode = 1;
+});

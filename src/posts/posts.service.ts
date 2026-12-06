@@ -1,7 +1,14 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
-import { PostStatus, Role } from '@prisma/client';
-import { CreatePostDto, ReviewPostDto } from './dto/post.dto';
+import {
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from "@nestjs/common";
+import { PrismaService } from "../prisma/prisma.service";
+import { PostStatus, Role } from "@prisma/client";
+import { CreatePostDto, ReviewPostDto, UpdatePostDto } from "./dto/post.dto";
+
+import { pagination } from "../common/pagination";
+import { publicUser } from "../common/privacy";
 
 @Injectable()
 export class PostsService {
@@ -14,15 +21,16 @@ export class PostsService {
     });
 
     if (!author) {
-      throw new NotFoundException('User not found.');
+      throw new NotFoundException("User not found.");
     }
 
     // Auto-approve rule: Verified Alumni or Admin
     const isAutoApproved =
-      author.profile?.verifiedAlumni ||
-      author.role === Role.ADMIN;
+      author.profile?.verifiedAlumni || author.role === Role.ADMIN;
 
-    const initialStatus = isAutoApproved ? PostStatus.APPROVED : PostStatus.PENDING;
+    const initialStatus = isAutoApproved
+      ? PostStatus.APPROVED
+      : PostStatus.PENDING;
 
     const post = await this.prisma.post.create({
       data: {
@@ -44,22 +52,34 @@ export class PostsService {
 
     return {
       message: isAutoApproved
-        ? 'Post published successfully.'
-        : 'Post submitted successfully and is pending admin review.',
-      post,
+        ? "Post published successfully."
+        : "Post submitted successfully and is pending admin review.",
+      post: { ...post, author: publicUser(post.author) },
       autoApproved: isAutoApproved,
     };
   }
 
-  async getFeed(currentUserId: string, page = 1, limit = 10) {
-    const skip = (page - 1) * limit;
+  async getFeed(
+    currentUserId: string,
+    page: number | string = 1,
+    limit: number | string = 10,
+    scope: "all" | "mine" = "all",
+  ) {
+    const bounds = pagination(page, limit);
+    page = bounds.pageNum;
+    limit = bounds.limitNum;
+    const skip = bounds.skip;
+    const where =
+      scope === "mine"
+        ? { authorId: currentUserId }
+        : { status: PostStatus.APPROVED };
 
     const [posts, total] = await Promise.all([
       this.prisma.post.findMany({
-        where: { status: PostStatus.APPROVED },
+        where,
         skip,
         take: limit,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         include: {
           author: {
             select: {
@@ -70,11 +90,15 @@ export class PostsService {
           },
         },
       }),
-      this.prisma.post.count({ where: { status: PostStatus.APPROVED } }),
+      this.prisma.post.count({ where }),
     ]);
 
     return {
-      posts,
+      posts: posts.map((post) => ({
+        ...post,
+        author: publicUser(post.author),
+      })),
+      scope,
       pagination: {
         page,
         limit,
@@ -84,15 +108,68 @@ export class PostsService {
     };
   }
 
-  async getModerationQueue(page = 1, limit = 20) {
-    const skip = (page - 1) * limit;
+  async updatePost(
+    id: string,
+    dto: UpdatePostDto,
+    actorId: string,
+    actorRole: Role,
+  ) {
+    const post = await this.prisma.post.findUnique({
+      where: { id },
+      include: { author: { include: { profile: true } } },
+    });
+
+    if (!post) {
+      throw new NotFoundException("Post not found.");
+    }
+
+    if (actorRole !== Role.ADMIN && post.authorId !== actorId) {
+      throw new ForbiddenException(
+        "You do not have permission to edit this post.",
+      );
+    }
+
+    const isAutoApproved =
+      post.author.profile?.verifiedAlumni || actorRole === Role.ADMIN;
+    const updatedPost = await this.prisma.post.update({
+      where: { id },
+      data: {
+        content: dto.content,
+        ...(dto.imageUrl !== undefined
+          ? { imageUrl: dto.imageUrl || null }
+          : {}),
+        status: isAutoApproved ? PostStatus.APPROVED : PostStatus.PENDING,
+        reviewedById: isAutoApproved ? post.reviewedById : null,
+        reviewNote: isAutoApproved ? post.reviewNote : null,
+      },
+      include: {
+        author: { select: { id: true, role: true, profile: true } },
+      },
+    });
+
+    return {
+      message: isAutoApproved
+        ? "Post updated successfully."
+        : "Post updated and submitted for admin review.",
+      post: { ...updatedPost, author: publicUser(updatedPost.author) },
+    };
+  }
+
+  async getModerationQueue(
+    page: number | string = 1,
+    limit: number | string = 20,
+  ) {
+    const bounds = pagination(page, limit);
+    page = bounds.pageNum;
+    limit = bounds.limitNum;
+    const skip = bounds.skip;
 
     const [posts, total] = await Promise.all([
       this.prisma.post.findMany({
         where: { status: PostStatus.PENDING },
         skip,
         take: limit,
-        orderBy: { createdAt: 'asc' },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
         include: {
           author: {
             select: {
@@ -118,29 +195,37 @@ export class PostsService {
     };
   }
 
-  async reviewPost(targetPostId: string, dto: ReviewPostDto, reviewerId: string) {
-    const post = await this.prisma.post.findUnique({ where: { id: targetPostId } });
+  async reviewPost(
+    targetPostId: string,
+    dto: ReviewPostDto,
+    reviewerId: string,
+  ) {
+    const post = await this.prisma.post.findUnique({
+      where: { id: targetPostId },
+    });
     if (!post) {
-      throw new NotFoundException('Post not found.');
+      throw new NotFoundException("Post not found.");
     }
 
-    const updatedPost = await this.prisma.post.update({
-      where: { id: targetPostId },
-      data: {
-        status: dto.status,
-        reviewedById: reviewerId,
-        reviewNote: dto.reviewNote,
-      },
-    });
-
-    await this.prisma.actorAuditLog.create({
-      data: {
-        actorId: reviewerId,
-        action: `POST_${dto.status}`,
-        targetType: 'Post',
-        targetId: targetPostId,
-        note: dto.reviewNote || `Post review decision: ${dto.status}`,
-      },
+    const updatedPost = await this.prisma.$transaction(async (tx) => {
+      const result = await tx.post.update({
+        where: { id: targetPostId },
+        data: {
+          status: dto.status,
+          reviewedById: reviewerId,
+          reviewNote: dto.reviewNote,
+        },
+      });
+      await tx.actorAuditLog.create({
+        data: {
+          actorId: reviewerId,
+          action: `POST_${dto.status}`,
+          targetType: "Post",
+          targetId: targetPostId,
+          note: dto.reviewNote || `Post review decision: ${dto.status}`,
+        },
+      });
+      return result;
     });
 
     return {
@@ -152,14 +237,16 @@ export class PostsService {
   async deletePost(id: string, actorId: string, actorRole: Role) {
     const post = await this.prisma.post.findUnique({ where: { id } });
     if (!post) {
-      throw new NotFoundException('Post not found.');
+      throw new NotFoundException("Post not found.");
     }
 
     if (actorRole !== Role.ADMIN && post.authorId !== actorId) {
-      throw new NotFoundException('You do not have permission to delete this post.');
+      throw new ForbiddenException(
+        "You do not have permission to delete this post.",
+      );
     }
 
     await this.prisma.post.delete({ where: { id } });
-    return { message: 'Post deleted successfully.' };
+    return { message: "Post deleted successfully." };
   }
 }
