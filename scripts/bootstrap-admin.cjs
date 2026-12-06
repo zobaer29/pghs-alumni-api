@@ -18,9 +18,13 @@ async function main() {
   const passwordHash = await bcrypt.hash(password, 12);
   await prisma.$transaction(
     async (tx) => {
-      if (await tx.user.count({ where: { role: "ADMIN", status: "APPROVED" } }))
+      if (
+        await tx.user.count({
+          where: { role: "SUPER_ADMIN", status: "APPROVED" },
+        })
+      )
         throw new Error(
-          "An approved administrator already exists. Use the administrator account to manage access.",
+          "An approved super administrator already exists. Use the super administrator account to manage access.",
         );
       const profile = {
         fullName: process.env.BOOTSTRAP_ADMIN_NAME || "Alumni Administrator",
@@ -33,20 +37,20 @@ async function main() {
         profile.batchYear < 1950 ||
         profile.batchYear > 2100
       )
-        throw new Error("Invalid administrator batch year.");
+        throw new Error("Invalid super administrator batch year.");
       const user = await tx.user.upsert({
         where: { email },
         create: {
           email,
           passwordHash,
-          role: "ADMIN",
+          role: "SUPER_ADMIN",
           status: "APPROVED",
           emailVerified: true,
           profile: { create: profile },
         },
         update: {
           passwordHash,
-          role: "ADMIN",
+          role: "SUPER_ADMIN",
           status: "APPROVED",
           emailVerified: true,
           profile: {
@@ -57,7 +61,7 @@ async function main() {
       await tx.actorAuditLog.create({
         data: {
           actorId: user.id,
-          action: "FIRST_ADMIN_BOOTSTRAP",
+          action: "FIRST_SUPER_ADMIN_BOOTSTRAP",
           targetType: "User",
           targetId: user.id,
         },
@@ -65,7 +69,7 @@ async function main() {
     },
     { isolationLevel: "Serializable" },
   );
-  console.log("First administrator is ready.");
+  console.log("First super administrator is ready.");
 }
 main()
   .catch((error) => {

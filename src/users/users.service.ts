@@ -17,17 +17,38 @@ import { publicUser } from "../common/privacy";
 export class UsersService {
   constructor(private prisma: PrismaService) {}
 
-  private async protectLastAdmin(tx: Prisma.TransactionClient, userId: string) {
+  private async protectSuperAdmin(
+    tx: Prisma.TransactionClient,
+    userId: string,
+  ) {
     const user = await tx.user.findUnique({ where: { id: userId } });
-    if (user?.role === Role.ADMIN && user.status === UserStatus.APPROVED) {
-      const admins = await tx.user.count({
-        where: { role: Role.ADMIN, status: UserStatus.APPROVED },
-      });
-      if (admins <= 1)
-        throw new ForbiddenException(
-          "At least one approved administrator must remain.",
-        );
+    if (user?.role === Role.SUPER_ADMIN) {
+      throw new ForbiddenException(
+        "Super administrator accounts cannot be changed here.",
+      );
     }
+  }
+
+  private async authorizeAdminControl(
+    tx: Prisma.TransactionClient,
+    actorId: string,
+    targetUserId: string,
+  ) {
+    const [actor, target] = await Promise.all([
+      tx.user.findUnique({ where: { id: actorId } }),
+      tx.user.findUnique({ where: { id: targetUserId } }),
+    ]);
+    if (!target) throw new NotFoundException("User not found.");
+    if (
+      actor?.status !== UserStatus.APPROVED ||
+      !([Role.ADMIN, Role.SUPER_ADMIN] as Role[]).includes(actor.role) ||
+      (actor.role !== Role.SUPER_ADMIN && target.role !== Role.MEMBER)
+    ) {
+      throw new ForbiddenException(
+        "Only super administrators can manage administrator accounts.",
+      );
+    }
+    await this.protectSuperAdmin(tx, targetUserId);
   }
 
   async getUsers(query: UsersQueryDto, userRole: Role) {
@@ -36,12 +57,12 @@ export class UsersService {
     const where: Prisma.UserWhereInput = {};
 
     if (query.status) {
-      if (userRole === Role.ADMIN) {
+      if (([Role.ADMIN, Role.SUPER_ADMIN] as Role[]).includes(userRole)) {
         where.status = query.status;
       } else {
         where.status = UserStatus.APPROVED;
       }
-    } else if (userRole !== Role.ADMIN) {
+    } else if (!([Role.ADMIN, Role.SUPER_ADMIN] as Role[]).includes(userRole)) {
       where.status = UserStatus.APPROVED;
     }
 
@@ -53,7 +74,7 @@ export class UsersService {
 
     if (query.search) {
       where.OR = [
-        ...(userRole === Role.ADMIN
+        ...(([Role.ADMIN, Role.SUPER_ADMIN] as Role[]).includes(userRole)
           ? [
               {
                 email: { contains: query.search, mode: "insensitive" as const },
@@ -107,7 +128,9 @@ export class UsersService {
     ]);
 
     return {
-      users: userRole === Role.ADMIN ? users : users.map(publicUser),
+      users: ([Role.ADMIN, Role.SUPER_ADMIN] as Role[]).includes(userRole)
+        ? users
+        : users.map(publicUser),
       pagination: {
         page: pageNum,
         limit: limitNum,
@@ -133,8 +156,7 @@ export class UsersService {
 
     const updatedUser = await this.prisma.$transaction(
       async (tx) => {
-        if (dto.status !== UserStatus.APPROVED)
-          await this.protectLastAdmin(tx, targetUserId);
+        await this.authorizeAdminControl(tx, actorId, targetUserId);
         const result = await tx.user.update({
           where: { id: targetUserId },
           data: {
@@ -189,8 +211,17 @@ export class UsersService {
 
     const updatedUser = await this.prisma.$transaction(
       async (tx) => {
-        if (dto.role !== Role.ADMIN)
-          await this.protectLastAdmin(tx, targetUserId);
+        const actor = await tx.user.findUnique({ where: { id: actorId } });
+        if (
+          actor?.role !== Role.SUPER_ADMIN ||
+          actor.status !== UserStatus.APPROVED
+        )
+          throw new ForbiddenException(
+            "Only super administrators can assign roles.",
+          );
+        if (!([Role.MEMBER, Role.ADMIN] as Role[]).includes(dto.role))
+          throw new ForbiddenException("Only MEMBER or ADMIN may be assigned.");
+        await this.protectSuperAdmin(tx, targetUserId);
         const result = await tx.user.update({
           where: { id: targetUserId },
           data: { role: dto.role },
@@ -222,7 +253,7 @@ export class UsersService {
   async deleteUser(id: string, actorId: string) {
     await this.prisma.$transaction(
       async (tx) => {
-        await this.protectLastAdmin(tx, id);
+        await this.authorizeAdminControl(tx, actorId, id);
         await tx.actorAuditLog.create({
           data: {
             actorId,

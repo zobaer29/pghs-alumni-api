@@ -15,7 +15,8 @@ export function writeRateLimit(prisma?: PrismaService) {
     const now = Date.now();
     const category = req.path.startsWith("/api/auth")
       ? "auth"
-      : req.path.startsWith("/api/guest-messages")
+      : req.path.startsWith("/api/guest-messages") ||
+          req.path.startsWith("/api/developer-support")
         ? "guest"
         : req.path.startsWith("/api/upload")
           ? "upload"

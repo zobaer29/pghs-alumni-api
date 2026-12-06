@@ -17,16 +17,16 @@ export class PostsService {
   async createPost(dto: CreatePostDto, authorId: string) {
     const author = await this.prisma.user.findUnique({
       where: { id: authorId },
-      include: { profile: true },
     });
 
     if (!author) {
       throw new NotFoundException("User not found.");
     }
 
-    // Auto-approve rule: Verified Alumni or Admin
-    const isAutoApproved =
-      author.profile?.verifiedAlumni || author.role === Role.ADMIN;
+    // Membership verification does not bypass post moderation.
+    const isAutoApproved = ([Role.ADMIN, Role.SUPER_ADMIN] as Role[]).includes(
+      author.role,
+    );
 
     const initialStatus = isAutoApproved
       ? PostStatus.APPROVED
@@ -116,21 +116,21 @@ export class PostsService {
   ) {
     const post = await this.prisma.post.findUnique({
       where: { id },
-      include: { author: { include: { profile: true } } },
     });
 
     if (!post) {
       throw new NotFoundException("Post not found.");
     }
 
-    if (actorRole !== Role.ADMIN && post.authorId !== actorId) {
+    if (post.authorId !== actorId) {
       throw new ForbiddenException(
         "You do not have permission to edit this post.",
       );
     }
 
-    const isAutoApproved =
-      post.author.profile?.verifiedAlumni || actorRole === Role.ADMIN;
+    const isAutoApproved = ([Role.ADMIN, Role.SUPER_ADMIN] as Role[]).includes(
+      actorRole,
+    );
     const updatedPost = await this.prisma.post.update({
       where: { id },
       data: {
@@ -240,7 +240,10 @@ export class PostsService {
       throw new NotFoundException("Post not found.");
     }
 
-    if (actorRole !== Role.ADMIN && post.authorId !== actorId) {
+    if (
+      !([Role.ADMIN, Role.SUPER_ADMIN] as Role[]).includes(actorRole) &&
+      post.authorId !== actorId
+    ) {
       throw new ForbiddenException(
         "You do not have permission to delete this post.",
       );

@@ -10,6 +10,7 @@ import { UploadModule } from "./upload/upload.module";
 import { EventsModule } from "./events/events.module";
 import { StatsModule } from "./stats/stats.module";
 import { GuestMessagesModule } from "./guest-messages/guest-messages.module";
+import { DeveloperSupportModule } from "./developer-support/developer-support.module";
 
 @Module({
   imports: [
@@ -22,6 +23,7 @@ import { GuestMessagesModule } from "./guest-messages/guest-messages.module";
     EventsModule,
     StatsModule,
     GuestMessagesModule,
+    DeveloperSupportModule,
   ],
   controllers: [AppController],
 })

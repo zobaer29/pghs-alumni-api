@@ -1,4 +1,4 @@
-import { IsEnum, IsOptional, IsString, MaxLength } from "class-validator";
+import { IsEnum, IsIn, IsOptional, IsString, MaxLength } from "class-validator";
 import { UserStatus, Role } from "@prisma/client";
 
 export class UpdateUserStatusDto {
@@ -12,6 +12,6 @@ export class UpdateUserStatusDto {
 }
 
 export class UpdateUserRoleDto {
-  @IsEnum(Role)
+  @IsIn([Role.MEMBER, Role.ADMIN])
   role: Role;
 }

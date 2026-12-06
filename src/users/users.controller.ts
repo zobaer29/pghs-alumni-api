@@ -52,9 +52,9 @@ export class UsersController {
     return this.usersService.updateUserStatus(id, dto, actorId);
   }
 
-  // Admin only role assignment
+  // Only super admins manage administrator access
   @UseGuards(RolesGuard)
-  @Roles(Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN)
   @Patch(":id/role")
   async updateUserRole(
     @Param("id") id: string,

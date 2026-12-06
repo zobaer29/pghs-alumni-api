@@ -2,12 +2,31 @@ generator client {
   provider = "prisma-client-js"
 }
 
+enum DeveloperSupportStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+model DeveloperSupport {
+  id String @id @default(cuid())
+  name String
+  amount Int
+  transactionId String @unique
+  status DeveloperSupportStatus @default(PENDING)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([createdAt, id])
+}
+
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
 enum Role {
+  SUPER_ADMIN
   MEMBER
   ADMIN
 }
@@ -46,6 +65,7 @@ model User {
   sessions  Session[]
   registrations EventRegistration[]
   auditLogs ActorAuditLog[]
+  signaturePosts SignaturePost[]
 
   @@index([status, createdAt])
 }
@@ -188,4 +208,20 @@ model EventRegistration {
 
   @@unique([userId, eventId])
   @@index([eventId])
+}
+
+model SignaturePost {
+  tournamentYear Int?
+  photos Json @default("[]")
+  id          String   @id @default(cuid())
+  category    String
+  title       String
+  description String
+  coverUrl    String?
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  createdBy   User?    @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([category, createdAt, id])
 }
